@@ -1090,18 +1090,20 @@ namespace LibGB28181SipServer
         }
 
         /// <summary>
-        /// sip Response 处理
+        /// 处理 SIP 应答；BYE 只由对应事务的成功应答或 481 确认结束，不接受错误方法或旧序号。
         /// </summary>
-        /// <param name="localSipChannel"></param>
-        /// <param name="localSipEndPoint"></param>
-        /// <param name="remoteEndPoint"></param>
-        /// <param name="sipResponse"></param>
-        /// <returns></returns>
+        /// <param name="localSipChannel">接收应答的本地 SIP 通道。</param>
+        /// <param name="localSipEndPoint">本地 SIP 监听端点。</param>
+        /// <param name="remoteEndPoint">本次应答的设备或下级平台端点。</param>
+        /// <param name="sipResponse">需要与待处理请求关联的方法、Call-ID、CSeq 和应答正文。</param>
+        /// <returns>完成适用的应答处理、等待通知或后续信令发送后结束的异步任务。</returns>
         public static async Task SipTransportResponseReceived(SIPChannel localSipChannel, SIPEndPoint localSipEndPoint,
             SIPEndPoint remoteEndPoint,
             SIPResponse sipResponse)
         {
             GCommon.Logger.Debug($"收到的回复信息:\r\n远端端点：{remoteEndPoint.ToString()}\r\n内容：{sipResponse}");
+            // RFC 3261 15.1：481 明确表示原 dialog 已不存在，不需要等待一个永远不会来的 200。
+            if (TryConfirmMissingByeDialog(sipResponse)) return;
             var status = sipResponse.Status;
             SIPMethodsEnum method;
             bool ret;
@@ -1216,6 +1218,30 @@ namespace LibGB28181SipServer
 
                     break;
             }
+        }
+
+        /// <summary>只接受当前 BYE 事务的 481；方法、Call-ID 和 CSeq 必须一致，其他错误仍保留隔离。</summary>
+        /// <param name="response">设备返回的 SIP 应答，不得以 INVITE 或旧序号的应答代替当前 BYE。</param>
+        /// <returns>匹配的 481 已处理时返回 true；等待方已退出则不再通知，未匹配则继续普通应答处理。</returns>
+        private static bool TryConfirmMissingByeDialog(SIPResponse response)
+        {
+            if (response.StatusCode != 481 || response.Header.CSeqMethod != SIPMethodsEnum.BYE ||
+                !Common.NeedResponseRequests.TryGetValue(response.Header.CallId, out var pending) ||
+                pending.SipRequest.Method != SIPMethodsEnum.BYE || pending.SipRequest.Header.CSeq != response.Header.CSeq)
+                return false;
+            // 与超时清理竞争时，只能移除刚刚核实的等待对象，不能移除后来一次重试。
+            if (!((ICollection<KeyValuePair<string, NeedReturnTask>>)Common.NeedResponseRequests)
+                .Remove(new KeyValuePair<string, NeedReturnTask>(response.Header.CallId, pending))) return false;
+            try
+            {
+                pending.AutoResetEvent.Set();
+                GCommon.Logger.Info($"[{Common.LoggerHead}]->BYE 应答 481 已确认原会话不存在->Call-ID:{response.Header.CallId}->CSeq:{response.Header.CSeq}");
+            }
+            catch (ObjectDisposedException)
+            {
+                // 等待方已超时退出时不能把已结束的旧事务通知给新任务；隔离由下一次重试继续确认。
+            }
+            return true;
         }
 
         #region 各类事件

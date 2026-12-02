@@ -145,6 +145,8 @@ namespace AKStreamWeb.Services
             {
                 lock (SipServerService.GetLiveLock(server.MediaServerId, stop.Stream))
                 {
+                // 持久化记录保留当前这次失败原因，不把历次同样的本地错误无限拼接给前端。
+                stop.LastError = "";
                 if (!stop.ByeConfirmed)
                 {
                     try
@@ -174,7 +176,7 @@ namespace AKStreamWeb.Services
                 {
                     var before = server.WebApiHelper.ListRtpServer(new ReqZLMediaKitRequestBase(), out var beforeResult);
                     if (beforeResult.Code != ErrorNumber.None || before?.Code != 0 || before.Data == null)
-                        throw new InvalidOperationException("无法查询当前接收服务，不能确认端口归属。");
+                        throw new InvalidOperationException($"无法查询当前接收服务，不能确认端口归属（接口状态={beforeResult.Code}，ZLM code={before?.Code.ToString() ?? "无响应"}，原因={beforeResult.ExceptMessage ?? before?.Msg ?? beforeResult.Message}）。");
                     // 同一流名可能已经由后来一次 INVITE 使用新端口，旧清理只能处理原端口。
                     var newer = before.Data.Any(x => x.Stream_Id == stop.Stream && x.Port != stop.Port);
                     if (!newer)
@@ -184,13 +186,16 @@ namespace AKStreamWeb.Services
                         server.WebApiHelper.CloseRtpPort(new ReqZLMediaKitCloseRtpPort { Stream_Id = stop.Stream }, out _);
                     }
                     var list = server.WebApiHelper.ListRtpServer(new ReqZLMediaKitRequestBase(), out var listResult);
-                    stop.ReceiverClosed = listResult.Code == ErrorNumber.None && list != null && list.Code == 0 &&
-                        list.Data != null && !list.Data.Any(x => x.Port == stop.Port || !newer && x.Stream_Id == stop.Stream);
+                    if (listResult.Code != ErrorNumber.None || list?.Code != 0 || list.Data == null)
+                        throw new InvalidOperationException($"关闭后查询接收服务失败（接口状态={listResult.Code}，ZLM code={list?.Code.ToString() ?? "无响应"}，原因={listResult.ExceptMessage ?? list?.Msg ?? listResult.Message}）。");
+                    stop.ReceiverClosed = !list.Data.Any(x => x.Port == stop.Port || !newer && x.Stream_Id == stop.Stream);
                     if (!stop.ReceiverClosed) stop.LastError += "；本地 RTP 接收端口关闭未确认。";
                 }
                 catch (Exception ex) { stop.ReceiverClosed = false; stop.LastError += "；本地关闭失败：" + ex.Message; }
 
                 var saved = server.KeeperWebApi.CompleteRtpPortStop(stop, out var keeperResult);
+                if (!saved || keeperResult.Code != ErrorNumber.None)
+                    stop.LastError += "；Keeper 未确认保存本次清理结果：" + (keeperResult.ExceptMessage ?? keeperResult.Message);
                 var success = stop.ByeConfirmed && stop.ReceiverClosed && saved && keeperResult.Code == ErrorNumber.None;
                 if (success)
                 {

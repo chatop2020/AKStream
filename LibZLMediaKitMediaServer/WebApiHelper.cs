@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using LibCommon;
 using LibZLMediaKitMediaServer.Structs.WebRequest.ZLMediaKit;
 using LibZLMediaKitMediaServer.Structs.WebResponse.ZLMediaKit;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace LibZLMediaKitMediaServer
 {
@@ -1463,11 +1468,12 @@ namespace LibZLMediaKitMediaServer
 
 
         /// <summary>
-        /// 获取rtp服务列表
+        /// 获取 RTP 接收服务列表。明确成功但省略 data、data=null 或空数组均表示没有接收服务；
+        /// 错误响应、缺少明确状态码或损坏列表不能作为端口已关闭的依据。
         /// </summary>
-        /// <param name="req"></param>
-        /// <param name="rs"></param>
-        /// <returns></returns>
+        /// <param name="req">接收服务列表请求，密钥由当前媒体服务器配置自动填入。</param>
+        /// <param name="rs">网络或解析错误；业务错误还需检查返回对象的 Code。</param>
+        /// <returns>明确成功时 Data 为非空引用的集合；集合可以为空。网络或格式异常返回 null。</returns>
         public ResZLMediaKitListRtpServer ListRtpServer(ReqZLMediaKitRequestBase req, out ResponseStruct rs)
         {
             rs = new ResponseStruct()
@@ -1494,7 +1500,7 @@ namespace LibZLMediaKitMediaServer
                         return null;
                     }
 
-                    var resZLMediaKitListRtpServer = JsonHelper.FromJson<ResZLMediaKitListRtpServer>(httpRet);
+                    var resZLMediaKitListRtpServer = ParseRtpServerList(httpRet);
                     if (resZLMediaKitListRtpServer != null)
                     {
                         return resZLMediaKitListRtpServer;
@@ -1530,6 +1536,36 @@ namespace LibZLMediaKitMediaServer
             }
 
             return null;
+        }
+
+        /// <summary>解析同一次 API 的原始结果，只把明确 code=0 的合法空列表归一化为空集合。</summary>
+        /// <param name="body">ZLM listRtpServer 返回的完整 JSON 正文，不包含请求密钥。</param>
+        /// <returns>带明确业务状态码的接收服务列表；失败业务码仍由调用者检查。</returns>
+        /// <exception cref="JsonException">状态码缺失、正文不完整或列表内容损坏时拒绝确认端口关闭。</exception>
+        private static ResZLMediaKitListRtpServer ParseRtpServerList(string body)
+        {
+            using var reader = new JsonTextReader(new StringReader(body));
+            var root = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+            if (reader.Read()) throw new JsonSerializationException("RTP 接收服务响应包含额外 JSON 内容。");
+            var codes = root.Properties().Where(x => x.Name.Equals("code", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (codes.Length != 1 || codes[0].Value.Type != JTokenType.Integer)
+                throw new JsonSerializationException("RTP 接收服务响应缺少明确的整数 code。");
+            var response = new ResZLMediaKitListRtpServer
+            {
+                Code = codes[0].Value.Value<int>(),
+                Msg = root.GetValue("msg", StringComparison.OrdinalIgnoreCase)?.Value<string>()
+            };
+            if (response.Code != 0) return response;
+            response.Data = new List<RtpPortData>();
+            var fields = root.Properties().Where(x => x.Name.Equals("data", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (fields.Length > 1) throw new JsonSerializationException("RTP 接收服务响应包含冲突的 data 字段。");
+            if (fields.Length == 0 || fields[0].Value.Type == JTokenType.Null) return response;
+            if (fields[0].Value.Type != JTokenType.Array)
+                throw new JsonSerializationException("RTP 接收服务列表不是数组。");
+            response.Data = fields[0].Value.ToObject<List<RtpPortData>>();
+            if (response.Data == null || response.Data.Any(x => x == null || x.Port == null || x.Port == 0 || string.IsNullOrWhiteSpace(x.Stream_Id)))
+                throw new JsonSerializationException("RTP 接收服务列表含有无效端口或流标识。");
+            return response;
         }
 
         /// <summary>
